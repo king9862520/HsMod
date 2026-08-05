@@ -213,8 +213,8 @@ jobs:
 
           - 上游提交：`${{ steps.upstream.outputs.sha }}`
           - 编译时间：${{ steps.upstream.outputs.build_date }}
-          - `HsMod.dll`：仅插件 DLL
-          - `${{ env.zip_name }}`：包含插件和 `unstripped_corlib` 的安装包
+          - HsMod.dll：仅插件 DLL
+          - ${{ env.zip_name }}：包含插件和 unstripped_corlib 的安装包
 
           > 这是根据上游源码生成的非官方自动编译版本。
           "@ | Set-Content $notesFile -Encoding UTF8
