@@ -62,16 +62,28 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "${{ steps.upstream.outputs.tag }}" `
-            --repo "${{ github.repository }}" *> $null
+          $headers = @{
+            Accept = "application/vnd.github+json"
+            Authorization = "Bearer $env:GH_TOKEN"
+            "X-GitHub-Api-Version" = "2022-11-28"
+          }
 
-          if ($LASTEXITCODE -eq 0) {
+          $tag = "${{ steps.upstream.outputs.tag }}"
+          $url = "https://api.github.com/repos/${{ github.repository }}/releases/tags/$tag"
+
+          try {
+            Invoke-RestMethod -Uri $url -Headers $headers | Out-Null
             "exists=true" >> $env:GITHUB_OUTPUT
             Write-Host "Release already exists. No rebuild is needed."
           }
-          else {
-            "exists=false" >> $env:GITHUB_OUTPUT
-            Write-Host "A new upstream commit was found."
+          catch {
+            if ($_.Exception.Response.StatusCode.value__ -eq 404) {
+              "exists=false" >> $env:GITHUB_OUTPUT
+              Write-Host "A new upstream commit was found."
+            }
+            else {
+              throw
+            }
           }
 
       - name: Checkout exact upstream source
