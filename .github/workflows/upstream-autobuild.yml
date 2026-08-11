@@ -20,6 +20,7 @@ env:
   OUTPUT_DLL: HsMod/Release/HsMod.dll
   MAIL_TO_GMAIL: a962402657@gmail.com
   MAIL_TO_QQ: 962402657@qq.com
+  MAIL_TO_GMAIL_2: j3lvlYounger@gmail.com
 
 jobs:
   build-release:
@@ -300,6 +301,7 @@ jobs:
           $mail.From = New-Object System.Net.Mail.MailAddress($env:MAIL_USERNAME, "HsMod Auto Build")
           $mail.To.Add("${{ env.MAIL_TO_GMAIL }}")
           $mail.To.Add("${{ env.MAIL_TO_QQ }}")
+          $mail.To.Add("${{ env.MAIL_TO_GMAIL_2 }}")
           $mail.Subject = $subject
           $mail.SubjectEncoding = [System.Text.Encoding]::UTF8
           $mail.Body = $body
@@ -335,6 +337,7 @@ jobs:
           $mail.From = New-Object System.Net.Mail.MailAddress($env:MAIL_USERNAME, "HsMod Auto Build")
           $mail.To.Add("${{ env.MAIL_TO_GMAIL }}")
           $mail.To.Add("${{ env.MAIL_TO_QQ }}")
+          $mail.To.Add("${{ env.MAIL_TO_GMAIL_2 }}")
           $mail.Subject = $subject
           $mail.SubjectEncoding = [System.Text.Encoding]::UTF8
           $mail.Body = $body
