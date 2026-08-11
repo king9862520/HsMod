@@ -1,13 +1,13 @@
-name: Upstream Auto Build & Release
+name: HsMod Upstream Auto Build
 
 on:
   workflow_dispatch:
   schedule:
-    # UTC 时间：每小时第 17 分钟检查一次上游更新
     - cron: "17 * * * *"
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: hsmod-upstream-autobuild
@@ -16,15 +16,45 @@ concurrency:
 env:
   UPSTREAM_REPOSITORY: Pik-4/HsMod
   UPSTREAM_BRANCH: bepinex5
+  FORK_BRANCH: bepinex5
   OUTPUT_DLL: HsMod/Release/HsMod.dll
+  MAIL_TO_GMAIL: a962402657@gmail.com
+  MAIL_TO_QQ: 962402657@qq.com
 
 jobs:
   build-release:
-    name: Check upstream, build and release
+    name: Sync, build, release and notify
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
 
     steps:
+      - name: Checkout fork for upstream sync
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FORK_BRANCH }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Sync fork with upstream
+        id: sync
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ((git remote) -contains "upstream") { git remote remove upstream }
+          git remote add upstream "https://github.com/${{ env.UPSTREAM_REPOSITORY }}.git"
+          git fetch upstream "${{ env.UPSTREAM_BRANCH }}" --prune
+          $behind = [int](git rev-list --count "HEAD..upstream/${{ env.UPSTREAM_BRANCH }}")
+          Write-Host "Fork is behind upstream by $behind commit(s)."
+          if ($behind -gt 0) {
+            git merge "upstream/${{ env.UPSTREAM_BRANCH }}" --no-edit
+            git push origin "HEAD:${{ env.FORK_BRANCH }}"
+            "changed=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "changed=false" >> $env:GITHUB_OUTPUT
+          }
+
       - name: Read latest upstream commit
         id: upstream
         shell: pwsh
@@ -36,25 +66,17 @@ jobs:
             Authorization = "Bearer $env:GH_TOKEN"
             "X-GitHub-Api-Version" = "2022-11-28"
           }
-
           $url = "https://api.github.com/repos/${{ env.UPSTREAM_REPOSITORY }}/commits/${{ env.UPSTREAM_BRANCH }}"
           $commit = Invoke-RestMethod -Uri $url -Headers $headers
-
           $sha = [string]$commit.sha
-          if ([string]::IsNullOrWhiteSpace($sha) -or $sha.Length -lt 7) {
-            throw "Unable to read the latest upstream commit."
-          }
-
+          if ([string]::IsNullOrWhiteSpace($sha) -or $sha.Length -lt 7) { throw "Unable to read latest upstream commit." }
           $shortSha = $sha.Substring(0, 7)
-          $tag = "autobuild-$shortSha"
-          $buildDate = Get-Date -Format "yyyy-MM-dd HH:mm 'UTC'"
-
+          $releaseTag = "autobuild-$shortSha"
+          $buildDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm 'UTC'")
           "sha=$sha" >> $env:GITHUB_OUTPUT
           "short_sha=$shortSha" >> $env:GITHUB_OUTPUT
-          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "release_tag=$releaseTag" >> $env:GITHUB_OUTPUT
           "build_date=$buildDate" >> $env:GITHUB_OUTPUT
-
-          Write-Host "Latest upstream commit: $sha"
 
       - name: Check whether this commit was already released
         id: release_check
@@ -67,23 +89,18 @@ jobs:
             Authorization = "Bearer $env:GH_TOKEN"
             "X-GitHub-Api-Version" = "2022-11-28"
           }
-
-          $tag = "${{ steps.upstream.outputs.tag }}"
+          $tag = "${{ steps.upstream.outputs.release_tag }}"
           $url = "https://api.github.com/repos/${{ github.repository }}/releases/tags/$tag"
-
           try {
-            Invoke-RestMethod -Uri $url -Headers $headers | Out-Null
+            $release = Invoke-RestMethod -Uri $url -Headers $headers
             "exists=true" >> $env:GITHUB_OUTPUT
-            Write-Host "Release already exists. No rebuild is needed."
-          }
-          catch {
+            "release_url=$($release.html_url)" >> $env:GITHUB_OUTPUT
+            Write-Host "Release already exists."
+          } catch {
             if ($_.Exception.Response.StatusCode.value__ -eq 404) {
               "exists=false" >> $env:GITHUB_OUTPUT
-              Write-Host "A new upstream commit was found."
-            }
-            else {
-              throw
-            }
+              Write-Host "New upstream commit found."
+            } else { throw }
           }
 
       - name: Checkout exact upstream source
@@ -94,17 +111,30 @@ jobs:
           ref: ${{ steps.upstream.outputs.sha }}
           fetch-depth: 1
           persist-credentials: false
+          clean: true
+
+      - name: Detect HsMod version
+        if: steps.release_check.outputs.exists != 'true'
+        id: version
+        shell: pwsh
+        run: |
+          $version = ""
+          if (Test-Path "HsMod/PluginInfo.cs") {
+            $content = Get-Content "HsMod/PluginInfo.cs" -Raw
+            $match = [regex]::Match($content, 'PLUGIN_VERSION\s*=\s*"([^"]+)"')
+            if ($match.Success) { $version = $match.Groups[1].Value }
+          }
+          if ([string]::IsNullOrWhiteSpace($version)) { $version = "build-${{ steps.upstream.outputs.short_sha }}" }
+          $safeVersion = $version -replace '[^0-9A-Za-z._-]', '-'
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "safe_version=$safeVersion" >> $env:GITHUB_OUTPUT
+          Write-Host "Detected version: $version"
 
       - name: Setup .NET 8 SDK
         if: steps.release_check.outputs.exists != 'true'
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.x"
-
-      - name: Show .NET information
-        if: steps.release_check.outputs.exists != 'true'
-        shell: pwsh
-        run: dotnet --info
 
       - name: Restore dependencies
         if: steps.release_check.outputs.exists != 'true'
@@ -120,134 +150,197 @@ jobs:
         if: steps.release_check.outputs.exists != 'true'
         shell: pwsh
         run: |
-          if (-not (Test-Path "${{ env.OUTPUT_DLL }}")) {
-            Write-Host "Files found under HsMod:"
-            Get-ChildItem "HsMod" -Recurse -File |
-              Select-Object -ExpandProperty FullName
-            throw "Compilation finished, but ${{ env.OUTPUT_DLL }} was not found."
-          }
-
+          if (-not (Test-Path "${{ env.OUTPUT_DLL }}")) { throw "Compiled DLL was not found: ${{ env.OUTPUT_DLL }}" }
           $file = Get-Item "${{ env.OUTPUT_DLL }}"
-          Write-Host "Compiled DLL: $($file.FullName)"
-          Write-Host "DLL size: $($file.Length) bytes"
+          Write-Host "Compiled DLL size: $($file.Length) bytes"
 
       - name: Create downloadable packages
         if: steps.release_check.outputs.exists != 'true'
         shell: pwsh
         run: |
+          $version = "${{ steps.version.outputs.safe_version }}"
           $shortSha = "${{ steps.upstream.outputs.short_sha }}"
-          $packageRoot = "HsMod-$shortSha"
+          $packageRoot = "HsMod-v$version-$shortSha"
           $pluginDir = Join-Path $packageRoot "BepInEx/plugins"
           $corlibDir = Join-Path $packageRoot "BepInEx/unstripped_corlib"
-
           New-Item -ItemType Directory -Force -Path $pluginDir | Out-Null
           New-Item -ItemType Directory -Force -Path $corlibDir | Out-Null
-
-          Copy-Item "${{ env.OUTPUT_DLL }}" `
-            (Join-Path $pluginDir "HsMod.dll") -Force
-
+          Copy-Item "${{ env.OUTPUT_DLL }}" (Join-Path $pluginDir "HsMod.dll") -Force
           if (Test-Path "HsMod/UnstrippedCorlib") {
-            Copy-Item "HsMod/UnstrippedCorlib/*" `
-              $corlibDir -Recurse -Force
+            Copy-Item "HsMod/UnstrippedCorlib/*" $corlibDir -Recurse -Force
           }
-          else {
-            Write-Warning "HsMod/UnstrippedCorlib was not found; the ZIP will contain only the plugin DLL."
-          }
-
           @"
           HsMod automatic upstream build
-
-          Upstream repository:
-          https://github.com/${{ env.UPSTREAM_REPOSITORY }}
-
-          Upstream branch:
-          ${{ env.UPSTREAM_BRANCH }}
-
-          Upstream commit:
-          ${{ steps.upstream.outputs.sha }}
-
-          Build time:
-          ${{ steps.upstream.outputs.build_date }}
+          Version: ${{ steps.version.outputs.version }}
+          Upstream: https://github.com/${{ env.UPSTREAM_REPOSITORY }}
+          Branch: ${{ env.UPSTREAM_BRANCH }}
+          Commit: ${{ steps.upstream.outputs.sha }}
+          Build time: ${{ steps.upstream.outputs.build_date }}
 
           Installation:
           1. Install BepInEx 5 x64 into the Hearthstone directory.
           2. Copy the BepInEx folder from this package into the Hearthstone directory.
-          3. Set this value in doorstop_config.ini:
-             dll_search_path_override = BepInEx\unstripped_corlib
+          3. Set dll_search_path_override = BepInEx\unstripped_corlib in doorstop_config.ini.
           4. Start Hearthstone.
-
-          This package is an unofficial automatic build from upstream source.
           "@ | Set-Content (Join-Path $packageRoot "README.txt") -Encoding UTF8
-
           Copy-Item "${{ env.OUTPUT_DLL }}" "HsMod.dll" -Force
-
-          $zipName = "HsMod-$shortSha.zip"
-          Compress-Archive -Path "$packageRoot/*" `
-            -DestinationPath $zipName -Force
-
+          $zipName = "$packageRoot.zip"
+          Compress-Archive -Path "$packageRoot/*" -DestinationPath $zipName -Force
           "zip_name=$zipName" >> $env:GITHUB_ENV
 
       - name: Upload temporary Actions artifact
         if: steps.release_check.outputs.exists != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: HsMod-${{ steps.upstream.outputs.short_sha }}
+          name: HsMod-v${{ steps.version.outputs.safe_version }}-${{ steps.upstream.outputs.short_sha }}
           path: |
             HsMod.dll
             ${{ env.zip_name }}
-          retention-days: 30
+          retention-days: 1
           if-no-files-found: error
           compression-level: 9
 
       - name: Publish GitHub Release
         if: steps.release_check.outputs.exists != 'true'
+        id: publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $notesFile = "release-notes.md"
-
+          $releaseTitle = "HsMod v${{ steps.version.outputs.version }} (${{ steps.upstream.outputs.short_sha }})"
           @"
-          自动从上游 **${{ env.UPSTREAM_REPOSITORY }}** 的
-          **${{ env.UPSTREAM_BRANCH }}** 分支编译。
+          HsMod 自动编译版本
 
-          - 上游提交：`${{ steps.upstream.outputs.sha }}`
+          - 版本：${{ steps.version.outputs.version }}
+          - 上游：${{ env.UPSTREAM_REPOSITORY }}
+          - 分支：${{ env.UPSTREAM_BRANCH }}
+          - Commit：${{ steps.upstream.outputs.sha }}
           - 编译时间：${{ steps.upstream.outputs.build_date }}
           - HsMod.dll：仅插件 DLL
-          - ${{ env.zip_name }}：包含插件和 unstripped_corlib 的安装包
+          - ${{ env.zip_name }}：完整安装包
 
-          > 这是根据上游源码生成的非官方自动编译版本。
+          这是根据上游源码生成的非官方自动编译版本。
           "@ | Set-Content $notesFile -Encoding UTF8
-
-          gh release create "${{ steps.upstream.outputs.tag }}" `
+          gh release create "${{ steps.upstream.outputs.release_tag }}" `
             "HsMod.dll" `
             "${{ env.zip_name }}" `
             --repo "${{ github.repository }}" `
-            --title "HsMod Auto Build ${{ steps.upstream.outputs.short_sha }}" `
+            --title $releaseTitle `
             --notes-file $notesFile `
             --latest
+          if ($LASTEXITCODE -ne 0) { throw "Failed to publish GitHub Release." }
+          $releaseUrl = "https://github.com/${{ github.repository }}/releases/tag/${{ steps.upstream.outputs.release_tag }}"
+          "release_url=$releaseUrl" >> $env:GITHUB_OUTPUT
 
-      - name: Keep only the latest 10 automatic releases
+      - name: Keep only the latest 5 automatic releases
         if: steps.release_check.outputs.exists != 'true'
         continue-on-error: true
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $releases = gh release list `
-            --repo "${{ github.repository }}" `
-            --limit 100 `
-            --json tagName,createdAt |
+          $releases = gh release list --repo "${{ github.repository }}" --limit 100 --json tagName,createdAt |
             ConvertFrom-Json |
             Where-Object { $_.tagName -like "autobuild-*" } |
             Sort-Object createdAt -Descending
-
-          $oldReleases = $releases | Select-Object -Skip 10
-
+          $oldReleases = $releases | Select-Object -Skip 5
           foreach ($release in $oldReleases) {
-            Write-Host "Deleting old automatic release: $($release.tagName)"
-            gh release delete $release.tagName `
-              --repo "${{ github.repository }}" `
-              --cleanup-tag `
-              --yes
+            gh release delete $release.tagName --repo "${{ github.repository }}" --cleanup-tag --yes
           }
+
+      - name: Delete temporary Actions artifact
+        if: steps.release_check.outputs.exists != 'true' && steps.publish.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Start-Sleep -Seconds 5
+          $headers = @{
+            Accept = "application/vnd.github+json"
+            Authorization = "Bearer $env:GH_TOKEN"
+            "X-GitHub-Api-Version" = "2022-11-28"
+          }
+          $listUrl = "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts"
+          $result = Invoke-RestMethod -Uri $listUrl -Headers $headers
+          foreach ($artifact in $result.artifacts) {
+            if ($artifact.name -like "HsMod-*") {
+              $deleteUrl = "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/$($artifact.id)"
+              Invoke-RestMethod -Method Delete -Uri $deleteUrl -Headers $headers
+            }
+          }
+
+      - name: Send release email notification
+        if: steps.release_check.outputs.exists != 'true' && steps.publish.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          MAIL_USERNAME: ${{ secrets.MAIL_USERNAME }}
+          MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:MAIL_USERNAME) -or [string]::IsNullOrWhiteSpace($env:MAIL_PASSWORD)) { throw "Mail secrets are missing." }
+          $releaseUrl = "${{ steps.publish.outputs.release_url }}"
+          $subject = "HsMod v${{ steps.version.outputs.version }} 自动编译成功"
+          $body = @"
+          HsMod 检测到上游更新，并已自动完成编译和发布。
+
+          版本：${{ steps.version.outputs.version }}
+          Commit：${{ steps.upstream.outputs.sha }}
+          编译时间：${{ steps.upstream.outputs.build_date }}
+
+          Release 下载：
+          $releaseUrl
+
+          文件：
+          HsMod.dll
+          ${{ env.zip_name }}
+          "@
+          $mail = New-Object System.Net.Mail.MailMessage
+          $mail.From = New-Object System.Net.Mail.MailAddress($env:MAIL_USERNAME, "HsMod Auto Build")
+          $mail.To.Add("${{ env.MAIL_TO_GMAIL }}")
+          $mail.To.Add("${{ env.MAIL_TO_QQ }}")
+          $mail.Subject = $subject
+          $mail.SubjectEncoding = [System.Text.Encoding]::UTF8
+          $mail.Body = $body
+          $mail.BodyEncoding = [System.Text.Encoding]::UTF8
+          $smtp = New-Object System.Net.Mail.SmtpClient("smtp.qq.com", 587)
+          $smtp.EnableSsl = $true
+          $smtp.Credentials = New-Object System.Net.NetworkCredential($env:MAIL_USERNAME, $env:MAIL_PASSWORD)
+          try { $smtp.Send($mail); Write-Host "Email sent successfully." }
+          finally { $mail.Dispose(); $smtp.Dispose() }
+
+      - name: Send manual email test when no new release exists
+        if: github.event_name == 'workflow_dispatch' && steps.release_check.outputs.exists == 'true'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          MAIL_USERNAME: ${{ secrets.MAIL_USERNAME }}
+          MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:MAIL_USERNAME) -or [string]::IsNullOrWhiteSpace($env:MAIL_PASSWORD)) { throw "Mail secrets are missing." }
+          $subject = "HsMod 自动编译邮件通知测试成功"
+          $body = @"
+          GitHub Actions 邮件通知测试。
+
+          当前上游 Commit：${{ steps.upstream.outputs.sha }}
+          当前 Commit 已有对应 Release，因此本次没有重复编译。
+
+          Release：
+          ${{ steps.release_check.outputs.release_url }}
+
+          如果你收到这封邮件，说明 QQ SMTP 和 GitHub Secrets 配置正常。
+          "@
+          $mail = New-Object System.Net.Mail.MailMessage
+          $mail.From = New-Object System.Net.Mail.MailAddress($env:MAIL_USERNAME, "HsMod Auto Build")
+          $mail.To.Add("${{ env.MAIL_TO_GMAIL }}")
+          $mail.To.Add("${{ env.MAIL_TO_QQ }}")
+          $mail.Subject = $subject
+          $mail.SubjectEncoding = [System.Text.Encoding]::UTF8
+          $mail.Body = $body
+          $mail.BodyEncoding = [System.Text.Encoding]::UTF8
+          $smtp = New-Object System.Net.Mail.SmtpClient("smtp.qq.com", 587)
+          $smtp.EnableSsl = $true
+          $smtp.Credentials = New-Object System.Net.NetworkCredential($env:MAIL_USERNAME, $env:MAIL_PASSWORD)
+          try { $smtp.Send($mail); Write-Host "Test email sent successfully." }
+          finally { $mail.Dispose(); $smtp.Dispose() }
